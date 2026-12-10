@@ -15,7 +15,14 @@ pub const SUPPORTED_PIDS: &[u16] = &[0x0124];
 
 const EP_IMAGE: u8 = 0x82;
 const CTRL_TIMEOUT: Duration = Duration::from_millis(1000);
-const IMAGE_TIMEOUT: Duration = Duration::from_millis(3000);
+/// Ảnh 112500 byte qua USB 2.0 mất ~7 ms; quá 1,5 s là thiết bị không gửi nữa. Trước đây 3 s —
+/// libzkfp gọi sensorCapture trên thread chụp của app nên chờ lâu = mọi lần chạm sau đó bị lỡ.
+const IMAGE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Dọn EP 0x82: thiết bị đang không gửi gì thì read_bulk hết hạn sau ngần này.
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(30);
+/// Bao nhiêu lần liên tiếp "có tay mà không nhận đủ ảnh" thì coi thiết bị kẹt và báo lỗi để
+/// lib.rs mở lại (chạy lại trình tự khởi động) thay vì cứ trả "chưa có tay" mãi.
+const MAX_BAD_FRAMES: u32 = 3;
 
 const REQ_START: u8 = 0xE0; // OUT, không dữ liệu: bước đầu tiên sau khi claim interface
 const REQ_SYNC: u8 = 0x80; // OUT, 16 byte 0; thiết bị trả lại 4 byte 0 trên EP 0x82
@@ -87,6 +94,28 @@ pub fn image_geometry(_pid: u16) -> (u16, u16, u32) {
     (300, 375, 500)
 }
 
+/// Kết quả một lần thử chụp.
+pub enum Frame<'a> {
+    /// Firmware (0xEA) nói chưa có ngón tay.
+    NoFinger,
+    /// Đủ một ảnh rộng x cao.
+    Image(&'a [u8]),
+    /// Có ngón tay nhưng ảnh nhận về không đủ (`got` byte) hoặc lệch khung: đã bỏ ảnh và dọn
+    /// EP 0x82. `drained` = số byte rác dọn được, `error` = lỗi USB nếu có.
+    Incomplete { got: usize, drained: usize, error: Option<rusb::Error> },
+    /// 0xEA trả lời không đúng dạng (khác 1 byte 0/1): `len` byte, byte đầu `value`.
+    Odd { len: usize, value: u8 },
+}
+
+/// Câu trả lời của lệnh 0xEA.
+pub enum FingerState {
+    Absent,
+    Present,
+    /// Không phải 1 byte 0/1. Trước đây bị coi là "chưa có tay" nên đầu đọc kẹt thì thư viện
+    /// cứ trả -8 mãi, chỉ rút ra cắm lại mới hết.
+    Odd { len: usize, value: u8 },
+}
+
 pub struct Device {
     handle: DeviceHandle<Context>,
     pub vid: u16,
@@ -104,6 +133,7 @@ pub struct Device {
     pub settings_from_eeprom: bool,
     image: Vec<u8>,
     started: bool,
+    bad_frames: u32,
 }
 
 fn vendor(dir: Direction) -> u8 {
@@ -111,9 +141,18 @@ fn vendor(dir: Direction) -> u8 {
 }
 
 impl Device {
-    pub fn open(dev: &rusb::Device<Context>) -> rusb::Result<Device> {
+    /// `reset` = reset cổng USB trước khi khởi động (libusb_reset_device) — tương đương rút ra
+    /// cắm lại bằng phần mềm, dùng khi mở lại sau lỗi / đầu đọc kẹt. Nếu reset làm thiết bị
+    /// enumerate lại (NotFound) thì trả lỗi để lần mở lại sau liệt kê lại từ đầu.
+    pub fn open(dev: &rusb::Device<Context>, reset: bool) -> rusb::Result<Device> {
         let desc = dev.device_descriptor()?;
         let handle = dev.open()?;
+        if reset {
+            match handle.reset() {
+                Err(rusb::Error::NotFound) | Err(rusb::Error::NoDevice) => return Err(rusb::Error::NotFound),
+                _ => {}
+            }
+        }
         // Không có kernel driver nào cho 1b55:0124, nhưng nếu có thì phải tách ra mới claim được.
         if let Ok(true) = handle.kernel_driver_active(0) {
             let _ = handle.detach_kernel_driver(0);
@@ -153,6 +192,7 @@ impl Device {
             settings_from_eeprom: false,
             image: vec![0; width as usize * height as usize],
             started: false,
+            bad_frames: 0,
         };
         d.start()?;
         Ok(d)
@@ -192,6 +232,9 @@ impl Device {
         self.out(REQ_SYNC, 0, 0, &[0u8; 16])?;
         let mut ack = [0u8; 4];
         let _ = self.handle.read_bulk(EP_IMAGE, &mut ack, Duration::from_millis(500));
+        // Gói ack đến trễ hơn 500 ms (máy chậm / USB qua VM) hoặc ảnh cũ còn kẹt từ phiên trước
+        // (app tắt ngang) sẽ nằm đầu EP 0x82 và bị đọc thành đầu ảnh đầu tiên -> lệch khung.
+        self.drain();
         let mut gpio = [0u8; 2];
         let _ = self.input(REQ_GPIO_GET, 0, 0x55, &mut gpio);
 
@@ -232,31 +275,79 @@ impl Device {
         self.out(REQ_SENSOR_REG, s.exposure & 0xff, 4, &[])
     }
 
-    pub fn finger_present(&self) -> rusb::Result<bool> {
+    pub fn finger_state(&self) -> rusb::Result<FingerState> {
         let mut b = [0u8; 1];
-        Ok(self.input(REQ_FINGER, 0, 0, &mut b)? == 1 && b[0] == 1)
+        let n = self.input(REQ_FINGER, 0, 0, &mut b)?;
+        Ok(match (n, b[0]) {
+            (1, 0) => FingerState::Absent,
+            (1, 1) => FingerState::Present,
+            (len, value) => FingerState::Odd { len, value },
+        })
     }
 
-    /// Một lần thử chụp, KHÔNG chặn chờ: chưa có ngón tay -> Ok(None) ngay (libzkfp tự gọi lại
+    /// Đọc bỏ mọi thứ còn nằm trên EP 0x82 (phần còn lại của ảnh hỏng, ack đến trễ, ảnh cũ) để
+    /// ảnh sau bắt đầu đúng từ byte 0. Trả số byte đã bỏ.
+    pub fn drain(&mut self) -> usize {
+        let mut buf = vec![0u8; 16384];
+        let mut total = 0;
+        // Tối đa ~10 ảnh: thiết bị cứ gửi mãi thì thôi, lần sau dọn tiếp.
+        for _ in 0..70 {
+            match self.handle.read_bulk(EP_IMAGE, &mut buf, DRAIN_TIMEOUT) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(rusb::Error::Pipe) => {
+                    let _ = self.handle.clear_halt(EP_IMAGE);
+                    break;
+                }
+                Err(_) => break, // Timeout = đã sạch
+            }
+        }
+        total
+    }
+
+    /// Một lần thử chụp, KHÔNG chặn chờ: chưa có ngón tay -> NoFinger ngay (libzkfp tự gọi lại
     /// theo vòng lặp, giống plugin Windows hỏi 0xEA khoảng 4 lần/giây).
-    pub fn capture(&mut self) -> rusb::Result<Option<&[u8]>> {
-        if !self.finger_present()? {
-            return Ok(None);
+    ///
+    /// Ảnh thiếu/lệch thì trước đây chỉ bị bỏ: phần còn lại của nó vẫn nằm trên EP 0x82 và thành
+    /// đầu của ảnh SAU -> ảnh sau cũng lệch, bị bỏ tiếp... -> "lúc chụp được lúc không". Giờ dọn
+    /// sạch EP sau mỗi ảnh hỏng để lần chạm kế tiếp nhận đúng khung.
+    pub fn capture(&mut self) -> rusb::Result<Frame<'_>> {
+        match self.finger_state()? {
+            FingerState::Absent => return Ok(Frame::NoFinger),
+            FingerState::Odd { len, value } => return Ok(Frame::Odd { len, value }),
+            FingerState::Present => {}
         }
         let total = self.image.len();
         let mut got = 0;
+        let mut error = None;
         while got < total {
             match self.handle.read_bulk(EP_IMAGE, &mut self.image[got..], IMAGE_TIMEOUT) {
                 Ok(0) => break,
                 Ok(n) => got += n,
-                Err(e) if got == 0 => return Err(e),
-                Err(_) => break,
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
             }
         }
-        if got < total {
-            return Ok(None); // ảnh thiếu: bỏ, lần sau chụp lại
+        if got == total {
+            self.bad_frames = 0;
+            return Ok(Frame::Image(&self.image));
         }
-        Ok(Some(&self.image))
+        // Mất thiết bị thì báo ngay để lib.rs mở lại.
+        if let Some(e @ (rusb::Error::NoDevice | rusb::Error::Io | rusb::Error::Access)) = error {
+            return Err(e);
+        }
+        if let Some(rusb::Error::Pipe) = error {
+            let _ = self.handle.clear_halt(EP_IMAGE);
+        }
+        let drained = self.drain();
+        self.bad_frames += 1;
+        if self.bad_frames >= MAX_BAD_FRAMES {
+            self.bad_frames = 0;
+            return Err(error.unwrap_or(rusb::Error::Timeout));
+        }
+        Ok(Frame::Incomplete { got, drained, error })
     }
 
     /// Hỏi-đáp bản quyền: thuật toán zkfinger10 gọi ngược qua sensorCheckLic; firmware trả 4 byte

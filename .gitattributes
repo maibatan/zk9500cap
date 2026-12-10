@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Script chạy trong WSL/Linux: checkout trên Windows mà thành CRLF thì bash báo "required file not found"
+*.sh text eol=lf

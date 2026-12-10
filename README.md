@@ -53,4 +53,30 @@ Thư viện link động `libusb-1.0.so.0` của hệ thống và cần **glibc 
 Không dùng feature `vendored-libusb` cho bản phát hành: build trên glibc ≥ 2.38 thì libusb kéo
 theo `__isoc23_*` (GLIBC_2.38).
 
-Bật log chẩn đoán bằng biến môi trường `ZK9500CAP_DEBUG=1` (ghi ra stderr).
+## Log
+
+Thư viện **luôn** ghi sự kiện vào `/tmp/zk9500cap.log` (đổi bằng `ZK9500CAP_LOG`, quá 1 MB thì
+đổi tên thành `.1`): mở/đóng/mở lại đầu đọc, mỗi ảnh chụp được (thời gian, độ sáng, độ tương
+phản σ), ảnh thiếu/lệch khung, lỗi USB. Giờ ghi theo UTC. `ZK9500CAP_DEBUG=1` thêm chi tiết và
+in cả ra stderr.
+
+Đọc log khi "lúc chụp được lúc không":
+
+| Thấy trong log | Nghĩa |
+|---|---|
+| không có dòng nào lúc chạm tay | firmware (0xEA) không báo có ngón tay: ngón khô/đặt hờ, mặt kính bẩn, hoặc đầu đọc |
+| `chụp OK … σ < 20 — ẢNH NHẠT` | có ảnh nhưng quá nhạt, thuật toán sẽ trả -9 (không trích được mẫu) |
+| `ảnh THIẾU` / `chụp lỗi USB` / `mở lại` | đường USB rớt gói: cáp, hub, cổng, hoặc USB passthrough của máy ảo |
+| `0xEA … BẤT THƯỜNG` rồi `reset USB` | đầu đọc kẹt (trả lời lệnh "có tay?" sai dạng); thư viện tự reset cổng USB như rút-cắm lại |
+| `mở lại: KHÔNG thấy đầu đọc` | thiết bị biến mất khỏi USB của máy (VM bị host lấy lại thiết bị / rớt nguồn) — phải xử lý ở máy thật |
+
+## Xử lý ảnh hỏng
+
+Ảnh thiếu (timeout giữa chừng, gói ngắn, overflow) thì phần còn lại nằm trên EP `0x82` và
+thành đầu của ảnh sau. Vì vậy sau mỗi ảnh hỏng, và ngay sau khi mở thiết bị, thư viện đọc bỏ
+hết dữ liệu còn kẹt. Ba ảnh hỏng liên tiếp thì coi như lỗi USB và mở lại thiết bị ngay (không
+chờ 2 giây như khi rút cáp).
+
+Đầu đọc kẹt: `0xEA` trả lời khác "1 byte 0/1" thì trước đây bị coi là "chưa có tay" nên
+`AcquireFingerprint` trả -8 mãi, phải rút cáp cắm lại. Giờ 10 lần liên tiếp (~2 giây) như vậy
+thì coi là kẹt. Mọi lần mở lại sau lỗi đều reset cổng USB trước (`libusb_reset_device`).

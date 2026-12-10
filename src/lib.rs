@@ -9,7 +9,7 @@
 
 pub mod device;
 
-use device::Device;
+use device::{Device, Frame};
 use rusb::Context;
 use std::ffi::{c_int, c_uint, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -29,10 +29,78 @@ fn debug_enabled() -> bool {
     std::env::var_os("ZK9500CAP_DEBUG").is_some()
 }
 
+/// File log LUÔN ghi (không cần biến môi trường): app GUI (HHH-Bridge) không có terminal nên
+/// stderr mất hết, mà "lúc chụp được lúc không" chỉ chẩn đoán được nếu biết mỗi lần chạm thư
+/// viện đã thấy gì. Chỉ ghi sự kiện (mở/đóng, mỗi ảnh, lỗi) — không ghi từng lần hỏi 0xEA.
+/// Đổi đường dẫn bằng ZK9500CAP_LOG; quá 1 MB thì đổi tên thành .1 rồi ghi file mới.
+fn log_path() -> std::path::PathBuf {
+    std::env::var_os("ZK9500CAP_LOG")
+        .map(Into::into)
+        .unwrap_or_else(|| "/tmp/zk9500cap.log".into())
+}
+
+static LOG_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_log(msg: &str) {
+    use std::io::Write;
+    let _g = lock(&LOG_LOCK);
+    let path = log_path();
+    if std::fs::metadata(&path).map(|m| m.len() > 1 << 20).unwrap_or(false) {
+        let mut old = path.clone().into_os_string();
+        old.push(".1");
+        let _ = std::fs::rename(&path, old);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    // Giờ UTC dạng HH:MM:SS.mmm — đủ để ghép với log của Bridge (Bridge ghi giờ địa phương).
+    let (s, ms) = (now.as_secs(), now.subsec_millis());
+    let line = format!(
+        "{:02}:{:02}:{:02}.{:03}Z pid {} {}\n",
+        s / 3600 % 24,
+        s / 60 % 60,
+        s % 60,
+        ms,
+        std::process::id(),
+        msg
+    );
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = f.write_all(line.as_bytes());
+    }
+}
+
+/// Sự kiện quan trọng: luôn vào file log, và ra stderr khi bật ZK9500CAP_DEBUG.
+macro_rules! log {
+    ($($t:tt)*) => {{
+        let m = format!($($t)*);
+        if debug_enabled() { eprintln!("[zk9500cap] {m}"); }
+        write_log(&m);
+    }};
+}
+
+/// Chi tiết: chỉ khi bật ZK9500CAP_DEBUG (stderr + file log).
 macro_rules! dbg_log {
     ($($t:tt)*) => {
-        if debug_enabled() { eprintln!("[zk9500cap] {}", format!($($t)*)); }
+        if debug_enabled() {
+            let m = format!($($t)*);
+            eprintln!("[zk9500cap] {m}");
+            write_log(&m);
+        }
     };
+}
+
+/// Độ sáng trung bình và độ tương phản (độ lệch chuẩn) của ảnh — ảnh "trắng trơn" (σ thấp) là
+/// ngón đặt hờ/khô, thuật toán sẽ không trích được mẫu (ZKFP_ERR_EXTRACT_FP = -9).
+fn image_stats(img: &[u8]) -> (u32, u32) {
+    if img.is_empty() {
+        return (0, 0);
+    }
+    let n = img.len() as f64;
+    let sum: u64 = img.iter().map(|&b| b as u64).sum();
+    let sq: u64 = img.iter().map(|&b| (b as u64) * (b as u64)).sum();
+    let mean = sum as f64 / n;
+    let var = (sq as f64 / n - mean * mean).max(0.0);
+    (mean.round() as u32, var.sqrt().round() as u32)
 }
 
 /// Mọi hàm xuất ra C đều đi qua đây: panic không được phép vượt ranh giới FFI.
@@ -95,7 +163,14 @@ struct Info {
 struct Inner {
     dev: Option<Device>,
     last_reopen: Instant,
+    /// Số lần hỏi 0xEA ra "chưa có tay" kể từ ảnh trước (chỉ để ghi log).
+    idle_polls: u64,
+    /// Số lần LIÊN TIẾP 0xEA trả lời bất thường; đủ ODD_LIMIT thì coi đầu đọc kẹt -> reset.
+    odd_polls: u32,
 }
+
+/// ~2 giây hỏi liên tục (app hỏi mỗi ~200 ms) mà 0xEA vẫn trả lời bất thường.
+const ODD_LIMIT: u32 = 10;
 
 pub struct Sensor {
     info: Info,
@@ -104,25 +179,40 @@ pub struct Sensor {
 
 impl Sensor {
     /// Rút/cắm lại đầu đọc: mở lại đúng thiết bị (theo serial), tối đa mỗi 2 giây một lần.
+    /// Luôn reset cổng USB trước (rút-cắm bằng phần mềm): chỉ gọi khi mất thiết bị / lỗi / kẹt,
+    /// và trước đây mở lại mà không reset thì đầu đọc đang kẹt vẫn kẹt — người dùng phải rút
+    /// cáp ra cắm lại mới chụp tiếp được.
     fn reopen(&self, inner: &mut Inner) {
         if inner.last_reopen.elapsed() < REOPEN_INTERVAL {
             return;
         }
         inner.last_reopen = Instant::now();
         inner.dev = None;
+        inner.odd_polls = 0;
         let ctx = match context(&mut lock(&GLOBAL)) {
             Some(c) => c,
             None => return,
         };
-        let Ok(list) = device::enumerate(&ctx) else { return };
+        let list = match device::enumerate(&ctx) {
+            Ok(l) => l,
+            Err(e) => {
+                log!("mở lại: liệt kê USB lỗi: {e}");
+                return;
+            }
+        };
+        if list.is_empty() {
+            log!("mở lại: KHÔNG thấy đầu đọc 1b55:0124 trên USB (rút cáp / chập chờn / VM nhả thiết bị?)");
+            return;
+        }
         for d in list {
-            match Device::open(&d) {
+            match Device::open(&d, true) {
                 Ok(dev) if dev.serial == self.info.serial || self.info.serial.is_empty() => {
-                    dbg_log!("đã mở lại đầu đọc {}", dev.serial);
+                    log!("đã mở lại đầu đọc {}", dev.serial);
                     inner.dev = Some(dev);
                     return;
                 }
-                _ => {}
+                Ok(dev) => dbg_log!("mở lại: bỏ qua đầu đọc khác SN {}", dev.serial),
+                Err(e) => log!("mở lại lỗi: {e}"),
             }
         }
     }
@@ -184,14 +274,14 @@ pub extern "C" fn sensorOpen(index: c_int) -> *mut c_void {
             dbg_log!("sensorOpen({index}): chỉ có {} đầu đọc", list.len());
             return std::ptr::null_mut();
         };
-        let dev = match Device::open(d) {
+        let dev = match Device::open(d, false) {
             Ok(dev) => dev,
             Err(e) => {
-                dbg_log!("sensorOpen({index}) lỗi: {e}");
+                log!("sensorOpen({index}) lỗi: {e}");
                 return std::ptr::null_mut();
             }
         };
-        dbg_log!(
+        log!(
             "mở {} {} SN {} ({}x{} @{}dpi, thông số {})",
             dev.manufacturer,
             dev.model,
@@ -214,7 +304,7 @@ pub extern "C" fn sensorOpen(index: c_int) -> *mut c_void {
         };
         let s = Box::new(Sensor {
             info,
-            inner: Mutex::new(Inner { dev: Some(dev), last_reopen: Instant::now() }),
+            inner: Mutex::new(Inner { dev: Some(dev), last_reopen: Instant::now(), idle_polls: 0, odd_polls: 0 }),
         });
         let p = Box::into_raw(s) as *mut c_void;
         lock(&GLOBAL).live.push(p as usize);
@@ -231,6 +321,7 @@ pub extern "C" fn sensorClose(h: *mut c_void) -> c_int {
         };
         g.live.swap_remove(pos);
         drop(g);
+        log!("sensorClose");
         // SAFETY: vừa gỡ khỏi `live` nên không ai khác còn lấy được con trỏ này.
         drop(unsafe { Box::from_raw(h as *mut Sensor) });
         0
@@ -251,22 +342,72 @@ pub extern "C" fn sensorCapture(h: *mut c_void, buf: *mut u8, _size: c_int) -> c
         if inner.dev.is_none() {
             s.reopen(&mut inner);
         }
+        let idle = inner.idle_polls;
         let Some(dev) = inner.dev.as_mut() else { return ERR_NO_DEVICE };
-        match dev.capture() {
-            Ok(Some(img)) => {
+        let t = Instant::now();
+        let mut odd = None;
+        let (ret, mut err) = match dev.capture() {
+            Ok(Frame::Image(img)) => {
                 // SAFETY: libzkfp cấp buffer rộng x cao (kiểm tra ở AcquireTemplateImage /
                 // ZKFPM_AcquireFingerprint), đúng bằng img.len().
                 unsafe { std::ptr::copy_nonoverlapping(img.as_ptr(), buf, img.len()) };
-                img.len() as c_int
+                let (mean, sigma) = image_stats(img);
+                log!(
+                    "chụp OK {} byte, {} ms, sáng TB {mean}, tương phản σ {sigma}{} (sau {idle} lần hỏi chưa có tay)",
+                    img.len(),
+                    t.elapsed().as_millis(),
+                    if sigma < 20 { " — ẢNH NHẠT: ngón đặt hờ/khô/bẩn, mặt kính bẩn?" } else { "" }
+                );
+                (img.len() as c_int, None)
             }
-            Ok(None) => 0,
-            Err(e) => {
-                dbg_log!("chụp lỗi: {e} -> sẽ mở lại đầu đọc");
-                inner.dev = None;
-                s.reopen(&mut inner);
-                if matches!(e, rusb::Error::NoDevice) { ERR_NO_DEVICE } else { ERR_USB }
+            Ok(Frame::NoFinger) => (0, None),
+            Ok(Frame::Odd { len, value }) => {
+                odd = Some((len, value));
+                (0, None)
+            }
+            Ok(Frame::Incomplete { got, drained, error }) => {
+                log!(
+                    "có tay nhưng ảnh THIẾU: {got}/{} byte sau {} ms ({}), đã dọn {drained} byte rác trên EP 0x82",
+                    s.info.width as usize * s.info.height as usize,
+                    t.elapsed().as_millis(),
+                    error.map(|e| e.to_string()).unwrap_or_else(|| "gói ngắn".into())
+                );
+                (0, None)
+            }
+            Err(e) => (if matches!(e, rusb::Error::NoDevice) { ERR_NO_DEVICE } else { ERR_USB }, Some(e)),
+        };
+        if ret == 0 {
+            inner.idle_polls += 1;
+        } else {
+            inner.idle_polls = 0;
+        }
+        match odd {
+            Some((len, value)) => {
+                inner.odd_polls += 1;
+                if inner.odd_polls == 1 {
+                    log!("0xEA (có tay?) trả lời BẤT THƯỜNG: {len} byte, giá trị {value:#04x} — đầu đọc có thể đang kẹt");
+                }
+                if inner.odd_polls >= ODD_LIMIT {
+                    log!("0xEA bất thường {} lần liên tiếp -> coi đầu đọc kẹt, reset USB", inner.odd_polls);
+                    err = Some(rusb::Error::Other);
+                }
+            }
+            None => {
+                if inner.odd_polls > 0 && err.is_none() {
+                    log!("0xEA trả lời bình thường trở lại sau {} lần bất thường", inner.odd_polls);
+                }
+                inner.odd_polls = 0;
             }
         }
+        if let Some(e) = err {
+            log!("chụp lỗi USB: {e} sau {} ms -> mở lại đầu đọc ngay", t.elapsed().as_millis());
+            inner.dev = None;
+            // Lỗi giữa chừng (không phải rút cáp) thì mở lại NGAY: trước đây bị chặn bởi khoảng
+            // 2 s tính từ lần mở trước -> mất thêm 2 s (~10 lần hỏi) không chụp được gì.
+            inner.last_reopen = Instant::now().checked_sub(REOPEN_INTERVAL).unwrap_or(inner.last_reopen);
+            s.reopen(&mut inner);
+        }
+        ret
     })
 }
 
@@ -403,7 +544,7 @@ pub extern "C" fn sensorCheckLic(h: *mut c_void, challenge: c_uint, _ptr: *mut c
         match dev.license_response(challenge) {
             Ok(v) => v as c_int,
             Err(e) => {
-                dbg_log!("sensorCheckLic({challenge:#x}) lỗi: {e}");
+                log!("sensorCheckLic({challenge:#x}) lỗi: {e}");
                 ERR_USB
             }
         }
