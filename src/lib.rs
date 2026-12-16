@@ -13,7 +13,7 @@ use device::{Device, Frame};
 use rusb::Context;
 use std::ffi::{c_int, c_uint, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 // Mã lỗi giống bản gốc.
@@ -41,32 +41,79 @@ fn log_path() -> std::path::PathBuf {
 
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
-fn write_log(msg: &str) {
-    use std::io::Write;
-    let _g = lock(&LOG_LOCK);
-    let path = log_path();
-    if std::fs::metadata(&path).map(|m| m.len() > 1 << 20).unwrap_or(false) {
-        let mut old = path.clone().into_os_string();
-        old.push(".1");
-        let _ = std::fs::rename(&path, old);
-    }
+/// struct tm của glibc x86_64/aarch64 (9 int + long tm_gmtoff + const char* tm_zone).
+#[repr(C)]
+struct Tm {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+    tm_gmtoff: std::ffi::c_long,
+    tm_zone: *const std::ffi::c_char,
+}
+
+extern "C" {
+    fn localtime_r(t: *const i64, out: *mut Tm) -> *mut Tm;
+    fn getuid() -> c_uint;
+}
+
+/// "dd/MM/yyyy HH:mm:ss.mmm" theo GIỜ MÁY — cùng kiểu với log của HHH-Bridge để đối chiếu.
+fn timestamp() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    // Giờ UTC dạng HH:MM:SS.mmm — đủ để ghép với log của Bridge (Bridge ghi giờ địa phương).
-    let (s, ms) = (now.as_secs(), now.subsec_millis());
-    let line = format!(
-        "{:02}:{:02}:{:02}.{:03}Z pid {} {}\n",
-        s / 3600 % 24,
-        s / 60 % 60,
-        s % 60,
-        ms,
-        std::process::id(),
-        msg
-    );
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = f.write_all(line.as_bytes());
+    let secs = now.as_secs() as i64;
+    // SAFETY: localtime_r chỉ ghi vào `tm` do mình cấp; tm_zone trỏ vào bộ nhớ tĩnh của libc.
+    let mut tm: Tm = unsafe { std::mem::zeroed() };
+    if unsafe { localtime_r(&secs, &mut tm) }.is_null() {
+        return format!("{secs}.{:03}", now.subsec_millis());
     }
+    format!(
+        "{:02}/{:02}/{} {:02}:{:02}:{:02}.{:03}",
+        tm.tm_mday,
+        tm.tm_mon + 1,
+        tm.tm_year + 1900,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        now.subsec_millis()
+    )
+}
+
+fn append_line(path: &std::path::Path, line: &str) -> bool {
+    use std::io::Write;
+    if std::fs::metadata(path).map(|m| m.len() > 1 << 20).unwrap_or(false) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        let _ = std::fs::rename(path, old);
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(line.as_bytes()))
+        .is_ok()
+}
+
+fn write_log(msg: &str) {
+    let _g = lock(&LOG_LOCK);
+    let line = format!("{} pid {} {}\n", timestamp(), std::process::id(), msg);
+    let path = log_path();
+    if append_line(&path, &line) {
+        return;
+    }
+    // File do user khác tạo (vd. chạy run-test.sh/zkprobe bằng sudo -> chủ là root; /tmp có
+    // sticky bit nên cũng không đổi tên được) -> ghi sang file riêng của user này.
+    // SAFETY: getuid() không có điều kiện lỗi.
+    let uid = unsafe { getuid() };
+    let mut alt = path.into_os_string();
+    alt.push(format!(".uid{uid}"));
+    append_line(std::path::Path::new(&alt), &line);
 }
 
 /// Sự kiện quan trọng: luôn vào file log, và ra stderr khi bật ZK9500CAP_DEBUG.
@@ -116,9 +163,12 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct Global {
     ctx: Option<Context>,
-    /// Địa chỉ các handle còn sống. libzkfp.so giữ g_hDevice SAU khi CloseDevice và thuật
-    /// toán vẫn có thể gọi sensorCheckLic trên nó -> chỉ deref con trỏ có trong danh sách này.
-    live: Vec<usize>,
+    /// Các handle còn sống: (địa chỉ trả cho libzkfp, Sensor). libzkfp.so giữ g_hDevice SAU khi
+    /// CloseDevice và thuật toán vẫn có thể gọi sensorCheckLic trên nó -> chỉ dùng handle có
+    /// trong danh sách này. Giữ Arc (không phải con trỏ thô): sensorClose chạy song song với
+    /// sensorCapture đang dở (app đóng thiết bị khi thread chụp chưa dừng hẳn) thì Sensor chỉ bị
+    /// giải phóng khi lần chụp đó xong — trước đây là use-after-free, chết cả tiến trình app.
+    live: Vec<(usize, Arc<Sensor>)>,
 }
 
 static GLOBAL: Mutex<Global> = Mutex::new(Global { ctx: None, live: Vec::new() });
@@ -169,8 +219,13 @@ struct Inner {
     odd_polls: u32,
 }
 
-/// ~2 giây hỏi liên tục (app hỏi mỗi ~200 ms) mà 0xEA vẫn trả lời bất thường.
-const ODD_LIMIT: u32 = 10;
+/// 0xEA trả lời SAI ĐỘ DÀI (khác 1 byte) ~10 lần liên tiếp (~2 s, app hỏi mỗi ~200 ms): chắc
+/// chắn là kẹt -> reset.
+const ODD_LIMIT_BAD_LEN: u32 = 10;
+/// Đúng 1 byte nhưng giá trị khác 0/1: chưa biết firmware có dùng giá trị khác cho trạng thái
+/// hợp lệ nào không (vd. tay vẫn đặt sau khi đã gửi ảnh) -> chỉ reset khi kéo dài ~10 s, để
+/// không reset liên tục khi người dùng để yên ngón tay.
+const ODD_LIMIT_BAD_VALUE: u32 = 50;
 
 pub struct Sensor {
     info: Info,
@@ -218,13 +273,12 @@ impl Sensor {
     }
 }
 
-/// Chỉ trả về &Sensor nếu con trỏ đúng là handle còn sống do sensorOpen cấp.
-fn sensor<'a>(h: *mut c_void) -> Option<&'a Sensor> {
-    if h.is_null() || !lock(&GLOBAL).live.contains(&(h as usize)) {
+/// Sensor của handle `h` nếu đó đúng là handle còn sống do sensorOpen cấp.
+fn sensor(h: *mut c_void) -> Option<Arc<Sensor>> {
+    if h.is_null() {
         return None;
     }
-    // SAFETY: địa chỉ nằm trong `live` <=> Box<Sensor> chưa bị sensorClose giải phóng.
-    Some(unsafe { &*(h as *const Sensor) })
+    lock(&GLOBAL).live.iter().find(|(p, _)| *p == h as usize).map(|(_, s)| Arc::clone(s))
 }
 
 // ── 10 hàm mà libzkfp.so nhập từ libsilkidcap.so ────────────────────────────────────
@@ -302,12 +356,13 @@ pub extern "C" fn sensorOpen(index: c_int) -> *mut c_void {
             serial: dev.serial.clone(),
             custom: dev.custom,
         };
-        let s = Box::new(Sensor {
+        let s = Arc::new(Sensor {
             info,
             inner: Mutex::new(Inner { dev: Some(dev), last_reopen: Instant::now(), idle_polls: 0, odd_polls: 0 }),
         });
-        let p = Box::into_raw(s) as *mut c_void;
-        lock(&GLOBAL).live.push(p as usize);
+        // Địa chỉ của Sensor trong Arc chỉ dùng làm SỐ định danh, không bao giờ deref.
+        let p = Arc::as_ptr(&s) as *mut c_void;
+        lock(&GLOBAL).live.push((p as usize, s));
         p
     })
 }
@@ -316,14 +371,14 @@ pub extern "C" fn sensorOpen(index: c_int) -> *mut c_void {
 pub extern "C" fn sensorClose(h: *mut c_void) -> c_int {
     guard(ERR_INVALID_HANDLE, || {
         let mut g = lock(&GLOBAL);
-        let Some(pos) = g.live.iter().position(|&p| p == h as usize) else {
+        let Some(pos) = g.live.iter().position(|(p, _)| *p == h as usize) else {
             return ERR_INVALID_HANDLE;
         };
-        g.live.swap_remove(pos);
+        let (_, s) = g.live.swap_remove(pos);
         drop(g);
         log!("sensorClose");
-        // SAFETY: vừa gỡ khỏi `live` nên không ai khác còn lấy được con trỏ này.
-        drop(unsafe { Box::from_raw(h as *mut Sensor) });
+        // Đóng đầu đọc ngay nếu không ai đang chụp; còn thì đóng khi lần chụp đó trả Arc.
+        drop(s);
         0
     })
 }
@@ -387,7 +442,8 @@ pub extern "C" fn sensorCapture(h: *mut c_void, buf: *mut u8, _size: c_int) -> c
                 if inner.odd_polls == 1 {
                     log!("0xEA (có tay?) trả lời BẤT THƯỜNG: {len} byte, giá trị {value:#04x} — đầu đọc có thể đang kẹt");
                 }
-                if inner.odd_polls >= ODD_LIMIT {
+                let limit = if len == 1 { ODD_LIMIT_BAD_VALUE } else { ODD_LIMIT_BAD_LEN };
+                if inner.odd_polls >= limit {
                     log!("0xEA bất thường {} lần liên tiếp -> coi đầu đọc kẹt, reset USB", inner.odd_polls);
                     err = Some(rusb::Error::Other);
                 }
@@ -430,7 +486,7 @@ fn int_param(s: &Sensor, code: c_int) -> c_int {
 #[no_mangle]
 pub extern "C" fn sensorGetParameter(h: *mut c_void, code: c_int) -> c_int {
     guard(ERR_USB, || match sensor(h) {
-        Some(s) => int_param(s, code),
+        Some(s) => int_param(&s, code),
         None => ERR_INVALID_HANDLE,
     })
 }
@@ -466,7 +522,7 @@ pub extern "C" fn sensorGetParameterEx(
             if cap < 4 {
                 return ERR_BUFFER_TOO_SMALL;
             }
-            return write(&int_param(s, code).to_le_bytes(), 4);
+            return write(&int_param(&s, code).to_le_bytes(), 4);
         }
         let text = match code {
             1101 => &s.info.manufacturer,
@@ -549,4 +605,37 @@ pub extern "C" fn sensorCheckLic(h: *mut c_void, challenge: c_uint, _ptr: *mut c
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_stats_mean_and_contrast() {
+        assert_eq!(image_stats(&[]), (0, 0));
+        assert_eq!(image_stats(&[128; 100]), (128, 0));
+        // nửa 0 nửa 200: TB 100, σ 100
+        let mut v = vec![0u8; 50];
+        v.extend([200u8; 50]);
+        assert_eq!(image_stats(&v), (100, 100));
+    }
+
+    #[test]
+    fn timestamp_is_local_bridge_style() {
+        // dd/MM/yyyy HH:mm:ss.mmm
+        let t = timestamp();
+        let b = t.as_bytes();
+        assert_eq!(t.len(), 23, "{t}");
+        assert_eq!((b[2], b[5], b[10], b[13], b[16], b[19]), (b'/', b'/', b' ', b':', b':', b'.'), "{t}");
+        assert!(t[6..10].parse::<u32>().unwrap() >= 2024, "{t}");
+    }
+
+    #[test]
+    fn unknown_handle_is_rejected() {
+        assert!(sensor(std::ptr::null_mut()).is_none());
+        assert!(sensor(0x1234 as *mut c_void).is_none());
+        assert_eq!(sensorClose(0x1234 as *mut c_void), ERR_INVALID_HANDLE);
+        assert_eq!(sensorCapture(0x1234 as *mut c_void, [0u8; 4].as_mut_ptr(), 4), ERR_INVALID_HANDLE);
+    }
 }

@@ -56,8 +56,8 @@ theo `__isoc23_*` (GLIBC_2.38).
 ## Log
 
 Thư viện **luôn** ghi sự kiện vào `/tmp/zk9500cap.log` (đổi bằng `ZK9500CAP_LOG`, quá 1 MB thì
-đổi tên thành `.1`): mở/đóng/mở lại đầu đọc, mỗi ảnh chụp được (thời gian, độ sáng, độ tương
-phản σ), ảnh thiếu/lệch khung, lỗi USB. Giờ ghi theo UTC. `ZK9500CAP_DEBUG=1` thêm chi tiết và
+đổi tên thành `.1`; không ghi được — vd. file do `sudo` tạo — thì ghi sang `/tmp/zk9500cap.log.uid<uid>`): mở/đóng/mở lại đầu đọc, mỗi ảnh chụp được (thời gian, độ sáng, độ tương
+phản σ), ảnh thiếu/lệch khung, lỗi USB. Giờ ghi theo giờ máy, cùng kiểu log của HHH-Bridge. `ZK9500CAP_DEBUG=1` thêm chi tiết và
 in cả ra stderr.
 
 Đọc log khi "lúc chụp được lúc không":
@@ -78,5 +78,6 @@ hết dữ liệu còn kẹt. Ba ảnh hỏng liên tiếp thì coi như lỗi U
 chờ 2 giây như khi rút cáp).
 
 Đầu đọc kẹt: `0xEA` trả lời khác "1 byte 0/1" thì trước đây bị coi là "chưa có tay" nên
-`AcquireFingerprint` trả -8 mãi, phải rút cáp cắm lại. Giờ 10 lần liên tiếp (~2 giây) như vậy
-thì coi là kẹt. Mọi lần mở lại sau lỗi đều reset cổng USB trước (`libusb_reset_device`).
+`AcquireFingerprint` trả -8 mãi, phải rút cáp cắm lại. Trả sai độ dài 10 lần liên tiếp (~2 giây), hoặc đúng 1
+byte nhưng giá trị lạ 50 lần liên tiếp (~10 giây, phòng giá trị hợp lệ chưa biết khi để yên
+tay), thì coi là kẹt. Mọi lần mở lại sau lỗi đều reset cổng USB trước (`libusb_reset_device`).
