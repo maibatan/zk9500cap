@@ -38,6 +38,7 @@ riêng ảnh đi qua bulk IN `0x82`.
 | Bật chụp | OUT `0xE1`: (1, `0x53`), (0, `0x32`), (1, `0x31`), (3, `0x30`) |
 | Có tay? | IN `0xEA` 1 byte: `01` = có ngón tay, ảnh đang chờ trên EP `0x82` |
 | Ảnh | bulk IN `0x82`, 112500 byte = 300×375 ảnh xám 8 bit. Đây đã là ảnh cuối, trùng từng byte với ảnh `libzkfp.dll` đưa cho thuật toán |
+| Ảnh thô | GPIO `0x31` = 1: firmware xử lý rồi gửi 300×375. GPIO `0x31` = 0: gửi nguyên cảm biến 1600×1200 = 1920000 byte (plugin Windows dùng cho firmware cũ, xem GPIO IN `0x55`: byte đầu > 4 hoặc byte sau > 0 là tự xử lý được) |
 | Bản quyền | IN `0xF3` wValue=challenge>>16 wIndex=challenge&0xffff, 4 byte, u32 LE |
 | Đóng | OUT `0xE1` wValue 0, wIndex `0x15`, `0x30`, `0x31` |
 
@@ -67,6 +68,7 @@ in cả ra stderr.
 | không có dòng nào lúc chạm tay | firmware (0xEA) không báo có ngón tay: ngón khô/đặt hờ, mặt kính bẩn, hoặc đầu đọc |
 | `chụp OK … σ < 20 — ẢNH NHẠT` | có ảnh nhưng quá nhạt, thuật toán sẽ trả -9 (không trích được mẫu) |
 | `ảnh THIẾU` / `chụp lỗi USB` / `mở lại` | đường USB rớt gói: cáp, hub, cổng, hoặc USB passthrough của máy ảo |
+| `gửi ẢNH THÔ 1920000 byte` | đầu đọc không vào chế độ ảnh đã xử lý; thư viện đọc hết ảnh đó rồi đặt lại chế độ, lần hỏi sau có ảnh đúng |
 | `0xEA … BẤT THƯỜNG` rồi `reset USB` | đầu đọc kẹt (trả lời lệnh "có tay?" sai dạng); thư viện tự reset cổng USB như rút-cắm lại |
 | `mở lại: KHÔNG thấy đầu đọc` | thiết bị biến mất khỏi USB của máy (VM bị host lấy lại thiết bị / rớt nguồn) — phải xử lý ở máy thật |
 
@@ -81,3 +83,15 @@ chờ 2 giây như khi rút cáp).
 `AcquireFingerprint` trả -8 mãi, phải rút cáp cắm lại. Trả sai độ dài 10 lần liên tiếp (~2 giây), hoặc đúng 1
 byte nhưng giá trị lạ 50 lần liên tiếp (~10 giây, phòng giá trị hợp lệ chưa biết khi để yên
 tay), thì coi là kẹt. Mọi lần mở lại sau lỗi đều reset cổng USB trước (`libusb_reset_device`).
+
+## Mở / đóng
+
+- `sensorClose` nhả USB ngay, kể cả khi thread khác đang chụp dở, và lần chụp dở đó không mở lại thiết bị nữa.
+- `CZKFPHelper::OpenDevice` khởi tạo thuật toán lỗi (`Init zkfinger10 failed`) thì trả NULL mà không gọi
+  `sensorClose`. `sensorOpen` và `sensorFree` tự đóng các handle bị bỏ rơi đó; nếu không, mọi lần mở sau đều
+  `Resource busy` cho tới khi thoát tiến trình.
+- `sensorOpen` chỉ reset cổng USB khi phiên trước chờ mãi không được ảnh nào (đầu đọc có thể kẹt mà vẫn trả lời
+  `0xEA` = "chưa có tay"), hoặc khi lần mở trước lỗi. Thử tối đa 3 lần, lần cuối không reset.
+- Trước khi reset luôn đọc hết EP `0x82`. Log máy thật 02/01/2027: đầu đọc gửi ảnh thô, bản cũ đọc dở (`Overflow`) rồi
+  reset giữa chừng -> `0xEA` vẫn báo có tay nhưng không gửi byte nào, vài giây sau đầu đọc rớt khỏi USB.
+- `sensorCheckLic` lỗi cũng thử lại tối đa 3 lần: thuật toán chỉ hỏi một lần, lúc mở đầu đọc lần đầu trong tiến trình.

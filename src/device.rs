@@ -18,11 +18,25 @@ const CTRL_TIMEOUT: Duration = Duration::from_millis(1000);
 /// Ảnh 112500 byte qua USB 2.0 mất ~7 ms; quá 1,5 s là thiết bị không gửi nữa. Trước đây 3 s —
 /// libzkfp gọi sensorCapture trên thread chụp của app nên chờ lâu = mọi lần chạm sau đó bị lỡ.
 const IMAGE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Nghỉ sau khi reset cổng USB cho đầu đọc khởi động xong.
+const RESET_SETTLE: Duration = Duration::from_millis(100);
 /// Dọn EP 0x82: thiết bị đang không gửi gì thì read_bulk hết hạn sau ngần này.
 const DRAIN_TIMEOUT: Duration = Duration::from_millis(30);
 /// Bao nhiêu lần liên tiếp "có tay mà không nhận đủ ảnh" thì coi thiết bị kẹt và báo lỗi để
 /// lib.rs mở lại (chạy lại trình tự khởi động) thay vì cứ trả "chưa có tay" mãi.
 const MAX_BAD_FRAMES: u32 = 3;
+/// Gói bulk USB 2.0. Mọi lần đọc EP 0x82 phải xin bội số của số này: thiết bị gửi dài hơn bộ đệm
+/// lẻ thì host báo Overflow và vứt luôn phần đã nhận.
+const PACKET: usize = 512;
+/// Ảnh THÔ của cảm biến (1600 x 1200). GPIO 0x31 = 0 thì firmware gửi ảnh này, = 1 thì gửi ảnh
+/// 300x375 đã xử lý; có lúc bật 0x31 rồi mà đầu đọc vẫn gửi ảnh thô.
+const RAW_FRAME: usize = 1600 * 1200;
+const RAW_TIMEOUT: Duration = Duration::from_millis(300);
+/// Plugin Windows đọc thêm 80 byte EEPROM, nghỉ 5 ms mỗi byte, giữa lúc đặt cảm biến và lúc bật chụp.
+const SENSOR_SETTLE: Duration = Duration::from_millis(400);
+const MODE_DELAY: Duration = Duration::from_millis(10);
+/// Bao nhiêu ảnh thô liên tiếp thì mở lại đầu đọc.
+const MAX_RAW_FRAMES: u32 = 4;
 
 const REQ_START: u8 = 0xE0; // OUT, không dữ liệu: bước đầu tiên sau khi claim interface
 const REQ_SYNC: u8 = 0x80; // OUT, 16 byte 0; thiết bị trả lại 4 byte 0 trên EP 0x82
@@ -103,6 +117,8 @@ pub enum Frame<'a> {
     /// Có ngón tay nhưng ảnh nhận về không đủ (`got` byte) hoặc lệch khung: đã bỏ ảnh và dọn
     /// EP 0x82. `drained` = số byte rác dọn được, `error` = lỗi USB nếu có.
     Incomplete { got: usize, drained: usize, error: Option<rusb::Error> },
+    /// Đầu đọc gửi ảnh thô `got` byte: đã đọc hết và đặt lại chế độ, lần thứ `count` liên tiếp.
+    Raw { got: usize, count: u32 },
     /// 0xEA trả lời không đúng dạng (khác 1 byte 0/1): `len` byte, byte đầu `value`.
     Odd { len: usize, value: u8 },
 }
@@ -134,6 +150,33 @@ pub struct Device {
     image: Vec<u8>,
     started: bool,
     bad_frames: u32,
+    raw_frames: u32,
+    /// Trả lời của GPIO 0x55: byte đầu > 4 hoặc byte sau > 0 là firmware tự xử lý được ảnh.
+    pub firmware: [u8; 2],
+    /// Lỗi khi reset cổng USB lúc mở (None = reset được hoặc không yêu cầu) — chỉ để ghi log.
+    pub reset_error: Option<rusb::Error>,
+    /// Số byte ảnh của phiên trước còn kẹt trên EP 0x82 lúc mở — chỉ để ghi log.
+    pub stale: usize,
+}
+
+/// Đọc bỏ dữ liệu trên EP 0x82 cho tới khi thiết bị ngừng gửi. Không được dừng hay reset giữa
+/// chừng một ảnh: ZK9500 treo và tự rớt khỏi USB.
+fn drain(handle: &DeviceHandle<Context>) -> usize {
+    let mut buf = vec![0u8; 64 * PACKET];
+    let mut total = 0;
+    while total < 3 * RAW_FRAME {
+        match handle.read_bulk(EP_IMAGE, &mut buf, DRAIN_TIMEOUT) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(rusb::Error::Pipe) => {
+                let _ = handle.clear_halt(EP_IMAGE);
+                break;
+            }
+            Err(rusb::Error::Overflow) => total += buf.len(),
+            Err(_) => break,
+        }
+    }
+    total
 }
 
 fn vendor(dir: Direction) -> u8 {
@@ -147,12 +190,6 @@ impl Device {
     pub fn open(dev: &rusb::Device<Context>, reset: bool) -> rusb::Result<Device> {
         let desc = dev.device_descriptor()?;
         let handle = dev.open()?;
-        if reset {
-            match handle.reset() {
-                Err(rusb::Error::NotFound) | Err(rusb::Error::NoDevice) => return Err(rusb::Error::NotFound),
-                _ => {}
-            }
-        }
         // Không có kernel driver nào cho 1b55:0124, nhưng nếu có thì phải tách ra mới claim được.
         if let Ok(true) = handle.kernel_driver_active(0) {
             let _ = handle.detach_kernel_driver(0);
@@ -162,6 +199,15 @@ impl Device {
             handle.set_active_configuration(1)?;
         }
         handle.claim_interface(0)?;
+        let stale = drain(&handle);
+        let mut reset_error = None;
+        if reset {
+            match handle.reset() {
+                Err(rusb::Error::NotFound) | Err(rusb::Error::NoDevice) => return Err(rusb::Error::NotFound),
+                Err(e) => reset_error = Some(e),
+                Ok(()) => std::thread::sleep(RESET_SETTLE),
+            }
+        }
 
         let ascii = |idx: Option<u8>| {
             idx.and_then(|i| handle.read_string_descriptor_ascii(i).ok())
@@ -190,12 +236,22 @@ impl Device {
             custom: [0; 16],
             settings: CaptureSettings::default(),
             settings_from_eeprom: false,
-            image: vec![0; width as usize * height as usize],
+            image: vec![0; (width as usize * height as usize).div_ceil(PACKET) * PACKET],
             started: false,
             bad_frames: 0,
+            raw_frames: 0,
+            firmware: [0; 2],
+            stale,
+            reset_error,
         };
         d.start()?;
         Ok(d)
+    }
+
+    /// (bus, địa chỉ) hiện tại trên USB — để biết handle nào đang giữ thiết bị nào.
+    pub fn location(&self) -> (u8, u8) {
+        let d = self.handle.device();
+        (d.bus_number(), d.address())
     }
 
     fn out(&self, req: u8, value: u16, index: u16, data: &[u8]) -> rusb::Result<()> {
@@ -230,13 +286,14 @@ impl Device {
     fn start(&mut self) -> rusb::Result<()> {
         self.out(REQ_START, 0, 0, &[])?;
         self.out(REQ_SYNC, 0, 0, &[0u8; 16])?;
-        let mut ack = [0u8; 4];
+        let mut ack = [0u8; PACKET];
         let _ = self.handle.read_bulk(EP_IMAGE, &mut ack, Duration::from_millis(500));
         // Gói ack đến trễ hơn 500 ms (máy chậm / USB qua VM) hoặc ảnh cũ còn kẹt từ phiên trước
         // (app tắt ngang) sẽ nằm đầu EP 0x82 và bị đọc thành đầu ảnh đầu tiên -> lệch khung.
-        self.drain();
+        drain(&self.handle);
         let mut gpio = [0u8; 2];
         let _ = self.input(REQ_GPIO_GET, 0, 0x55, &mut gpio);
+        self.firmware = gpio;
 
         let cam: [u8; 12] = self.eeprom_range(0x30)?;
         let leds: [u8; 6] = self.eeprom_range(0x70)?;
@@ -249,11 +306,30 @@ impl Device {
         }
 
         self.apply_settings()?;
+        std::thread::sleep(SENSOR_SETTLE);
+        self.started = true;
+        self.enable()
+    }
+
+    /// Bật chụp, chọn ảnh firmware đã xử lý (0x31 = 1).
+    fn enable(&self) -> rusb::Result<()> {
         for (idx, val) in [(0x53u16, 1u16), (0x32, 0), (0x31, 1), (0x30, 3)] {
             self.out(REQ_GPIO_SET, val, idx, &[])?;
+            std::thread::sleep(MODE_DELAY);
         }
-        self.started = true;
         Ok(())
+    }
+
+    /// Đầu đọc đang gửi ảnh thô: tắt chụp rồi bật lại chế độ ảnh đã xử lý.
+    fn restore_mode(&mut self) -> rusb::Result<()> {
+        for idx in [0x30u16, 0x31] {
+            self.out(REQ_GPIO_SET, 0, idx, &[])?;
+            std::thread::sleep(MODE_DELAY);
+        }
+        if self.raw_frames > 1 {
+            return self.start();
+        }
+        self.enable()
     }
 
     fn apply_settings(&self) -> rusb::Result<()> {
@@ -285,24 +361,16 @@ impl Device {
         })
     }
 
-    /// Đọc bỏ mọi thứ còn nằm trên EP 0x82 (phần còn lại của ảnh hỏng, ack đến trễ, ảnh cũ) để
-    /// ảnh sau bắt đầu đúng từ byte 0. Trả số byte đã bỏ.
-    pub fn drain(&mut self) -> usize {
-        let mut buf = vec![0u8; 16384];
-        let mut total = 0;
-        // Tối đa ~10 ảnh: thiết bị cứ gửi mãi thì thôi, lần sau dọn tiếp.
-        for _ in 0..70 {
-            match self.handle.read_bulk(EP_IMAGE, &mut buf, DRAIN_TIMEOUT) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(rusb::Error::Pipe) => {
-                    let _ = self.handle.clear_halt(EP_IMAGE);
-                    break;
-                }
-                Err(_) => break, // Timeout = đã sạch
+    /// Đọc nốt ảnh thô đã nhận `got` byte đầu. Trả tổng số byte.
+    fn finish_raw(&self, mut got: usize) -> usize {
+        let mut buf = vec![0u8; 64 * PACKET];
+        while got < RAW_FRAME {
+            match self.handle.read_bulk(EP_IMAGE, &mut buf, RAW_TIMEOUT) {
+                Ok(n) if n > 0 => got += n,
+                _ => break,
             }
         }
-        total
+        got + drain(&self.handle)
     }
 
     /// Một lần thử chụp, KHÔNG chặn chờ: chưa có ngón tay -> NoFinger ngay (libzkfp tự gọi lại
@@ -317,13 +385,18 @@ impl Device {
             FingerState::Odd { len, value } => return Ok(Frame::Odd { len, value }),
             FingerState::Present => {}
         }
-        let total = self.image.len();
+        let total = self.width as usize * self.height as usize;
         let mut got = 0;
         let mut error = None;
         while got < total {
             match self.handle.read_bulk(EP_IMAGE, &mut self.image[got..], IMAGE_TIMEOUT) {
                 Ok(0) => break,
-                Ok(n) => got += n,
+                Ok(n) => {
+                    got += n;
+                    if n % PACKET != 0 {
+                        break;
+                    }
+                }
                 Err(e) => {
                     error = Some(e);
                     break;
@@ -332,7 +405,19 @@ impl Device {
         }
         if got == total {
             self.bad_frames = 0;
-            return Ok(Frame::Image(&self.image));
+            self.raw_frames = 0;
+            return Ok(Frame::Image(&self.image[..total]));
+        }
+        if got > total {
+            let got = self.finish_raw(got);
+            self.bad_frames = 0;
+            self.raw_frames += 1;
+            let count = self.raw_frames;
+            if count >= MAX_RAW_FRAMES {
+                return Err(rusb::Error::Other);
+            }
+            self.restore_mode()?;
+            return Ok(Frame::Raw { got, count });
         }
         // Mất thiết bị thì báo ngay để lib.rs mở lại.
         if let Some(e @ (rusb::Error::NoDevice | rusb::Error::Io | rusb::Error::Access)) = error {
@@ -341,7 +426,7 @@ impl Device {
         if let Some(rusb::Error::Pipe) = error {
             let _ = self.handle.clear_halt(EP_IMAGE);
         }
-        let drained = self.drain();
+        let drained = drain(&self.handle);
         self.bad_frames += 1;
         if self.bad_frames >= MAX_BAD_FRAMES {
             self.bad_frames = 0;
@@ -368,8 +453,11 @@ impl Device {
 
     fn stop(&mut self) {
         if self.started {
+            // Thiết bị không trả lời thì thôi ngay: mỗi lệnh chờ tới 1 s, trong khi app đang đợi đóng.
             for idx in [0x15u16, 0x30, 0x31] {
-                let _ = self.out(REQ_GPIO_SET, 0, idx, &[]);
+                if self.out(REQ_GPIO_SET, 0, idx, &[]).is_err() {
+                    break;
+                }
             }
             self.started = false;
         }

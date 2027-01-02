@@ -13,6 +13,7 @@ use device::{Device, Frame};
 use rusb::Context;
 use std::ffi::{c_int, c_uint, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,10 @@ const ERR_NO_DEVICE: c_int = -19;
 const ERR_USB: c_int = -1;
 
 const REOPEN_INTERVAL: Duration = Duration::from_secs(2);
+/// Số lần thử trong một sensorOpen / sensorCheckLic.
+const OPEN_ATTEMPTS: u32 = 3;
+const RETRY_DELAY: Duration = Duration::from_millis(300);
+const REENUMERATE_TIMEOUT: Duration = Duration::from_secs(4);
 
 fn debug_enabled() -> bool {
     std::env::var_os("ZK9500CAP_DEBUG").is_some()
@@ -217,7 +222,18 @@ struct Inner {
     idle_polls: u64,
     /// Số lần LIÊN TIẾP 0xEA trả lời bất thường; đủ ODD_LIMIT thì coi đầu đọc kẹt -> reset.
     odd_polls: u32,
+    /// Lần mở lại trước đã reset và thiết bị được nhận lại từ đầu: lần này không reset nữa, nếu
+    /// không thì cứ reset -> biến mất -> reset mãi.
+    just_reset: bool,
+    got_image: bool,
 }
+
+/// Phiên vừa đóng đã hỏi khá lâu mà không được ảnh nào. Đầu đọc có thể kẹt ở trạng thái 0xEA mãi là
+/// "chưa có tay", không có lỗi nào để nhận ra -> lần mở sau reset cổng USB.
+static WAS_SILENT: AtomicBool = AtomicBool::new(false);
+/// Số lần hỏi (~200 ms mỗi lần) từ ảnh cuối cùng: phiên chưa có ảnh nào / phiên đã từng có ảnh.
+const SILENT_POLLS_NEW: u64 = 5;
+const SILENT_POLLS_USED: u64 = 100;
 
 /// 0xEA trả lời SAI ĐỘ DÀI (khác 1 byte) ~10 lần liên tiếp (~2 s, app hỏi mỗi ~200 ms): chắc
 /// chắn là kẹt -> reset.
@@ -230,6 +246,8 @@ const ODD_LIMIT_BAD_VALUE: u32 = 50;
 pub struct Sensor {
     info: Info,
     inner: Mutex<Inner>,
+    /// Đã sensorClose/sensorFree: lần chụp còn dở không được mở lại thiết bị nữa.
+    closed: AtomicBool,
 }
 
 impl Sensor {
@@ -238,7 +256,7 @@ impl Sensor {
     /// và trước đây mở lại mà không reset thì đầu đọc đang kẹt vẫn kẹt — người dùng phải rút
     /// cáp ra cắm lại mới chụp tiếp được.
     fn reopen(&self, inner: &mut Inner) {
-        if inner.last_reopen.elapsed() < REOPEN_INTERVAL {
+        if self.closed.load(Ordering::SeqCst) || inner.last_reopen.elapsed() < REOPEN_INTERVAL {
             return;
         }
         inner.last_reopen = Instant::now();
@@ -260,16 +278,99 @@ impl Sensor {
             return;
         }
         for d in list {
-            match Device::open(&d, true) {
+            match Device::open(&d, !inner.just_reset) {
                 Ok(dev) if dev.serial == self.info.serial || self.info.serial.is_empty() => {
                     log!("đã mở lại đầu đọc {}", dev.serial);
                     inner.dev = Some(dev);
+                    inner.just_reset = false;
                     return;
                 }
                 Ok(dev) => dbg_log!("mở lại: bỏ qua đầu đọc khác SN {}", dev.serial),
-                Err(e) => log!("mở lại lỗi: {e}"),
+                Err(e) => {
+                    log!("mở lại lỗi: {e}");
+                    inner.just_reset = !inner.just_reset && matches!(e, rusb::Error::NotFound);
+                }
             }
         }
+    }
+}
+
+impl Sensor {
+    /// Nhả thiết bị NGAY, kể cả khi thread khác đang chụp dở (chờ lần chụp đó xong). Trước đây để
+    /// lần chụp dở tự nhả sau -> app đóng rồi mở lại liền thì gặp "Resource busy".
+    /// Không được giữ khoá GLOBAL khi gọi: reopen() giữ `inner` rồi mới lấy GLOBAL.
+    fn shut(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        lock(&self.inner).dev = None;
+    }
+
+    fn force_reopen(&self, inner: &mut Inner) {
+        inner.dev = None;
+        inner.last_reopen = Instant::now().checked_sub(REOPEN_INTERVAL).unwrap_or(inner.last_reopen);
+        self.reopen(inner);
+    }
+}
+
+/// Đóng các handle còn sống đang giữ đúng thiết bị ở `loc`. CZKFPHelper::OpenDevice mà khởi tạo
+/// thuật toán lỗi thì trả NULL nhưng KHÔNG gọi sensorClose: handle đó không ai đóng được nữa và
+/// giữ interface USB tới khi thoát tiến trình -> mọi lần mở sau đều "Resource busy".
+fn release_stale(loc: (u8, u8)) {
+    let live: Vec<_> = lock(&GLOBAL).live.clone();
+    for (p, s) in live {
+        let same = lock(&s.inner).dev.as_ref().is_some_and(|d| d.location() == loc);
+        if same {
+            log!("sensorOpen: handle cũ chưa đóng còn giữ đầu đọc -> đóng nó");
+            s.shut();
+            lock(&GLOBAL).live.retain(|(q, _)| *q != p);
+        }
+    }
+}
+
+/// Mở đầu đọc thứ `index`. Chỉ reset cổng USB khi phiên trước chờ mãi không được ảnh nào hoặc lần mở
+/// trước lỗi; lần thử cuối không reset, phòng máy/VM không chịu được reset.
+fn open_device(index: c_int) -> Option<Device> {
+    let index = usize::try_from(index).ok()?;
+    let mut reset = WAS_SILENT.swap(false, Ordering::SeqCst);
+    if reset {
+        log!("sensorOpen: phiên trước chờ mãi không được ảnh nào -> reset cổng USB trước khi mở");
+    }
+    let mut failures = 0;
+    // Reset xong thiết bị có thể biến mất rồi hiện lại với địa chỉ mới, udev cấp quyền trễ một chút.
+    let mut returning: Option<Instant> = None;
+    loop {
+        let waiting = returning.is_some_and(|t| t.elapsed() < REENUMERATE_TIMEOUT);
+        let ctx = context(&mut lock(&GLOBAL))?;
+        let list = device::enumerate(&ctx).unwrap_or_default();
+        let result = match list.get(index) {
+            Some(d) => {
+                release_stale((d.bus_number(), d.address()));
+                Device::open(d, reset)
+            }
+            None => Err(rusb::Error::NoDevice),
+        };
+        match result {
+            Ok(dev) => {
+                if let Some(e) = dev.reset_error {
+                    log!("sensorOpen: không reset được cổng USB: {e}");
+                }
+                return Some(dev);
+            }
+            Err(rusb::Error::NotFound) if reset => {
+                log!("sensorOpen: reset xong đầu đọc được nhận lại từ đầu, chờ nó hiện ra");
+                reset = false;
+                returning = Some(Instant::now());
+            }
+            Err(rusb::Error::NoDevice | rusb::Error::NotFound | rusb::Error::Access) if waiting => {}
+            Err(e) => {
+                failures += 1;
+                log!("sensorOpen({index}) lỗi (lần {failures}/{OPEN_ATTEMPTS}): {e}");
+                if failures >= OPEN_ATTEMPTS || matches!(e, rusb::Error::Access) || list.is_empty() {
+                    return None;
+                }
+                reset = failures + 1 < OPEN_ATTEMPTS;
+            }
+        }
+        std::thread::sleep(RETRY_DELAY);
     }
 }
 
@@ -298,10 +399,16 @@ pub extern "C" fn sensorGetCount() -> c_int {
     guard(0, device_count)
 }
 
-/// Giải phóng ngữ cảnh libusb nếu không còn handle nào mở (ZKFPM_Terminate).
+/// Đóng mọi handle còn sót rồi giải phóng ngữ cảnh libusb (ZKFPM_Terminate).
 #[no_mangle]
 pub extern "C" fn sensorFree() -> c_int {
     guard(0, || {
+        let stale = std::mem::take(&mut lock(&GLOBAL).live);
+        for (_, s) in &stale {
+            log!("sensorFree: handle chưa đóng -> đóng nó");
+            s.shut();
+        }
+        drop(stale);
         let mut g = lock(&GLOBAL);
         if g.live.is_empty() {
             g.ctx = None;
@@ -313,38 +420,21 @@ pub extern "C" fn sensorFree() -> c_int {
 #[no_mangle]
 pub extern "C" fn sensorOpen(index: c_int) -> *mut c_void {
     guard(std::ptr::null_mut(), || {
-        let ctx = match context(&mut lock(&GLOBAL)) {
-            Some(c) => c,
-            None => return std::ptr::null_mut(),
-        };
-        let list = match device::enumerate(&ctx) {
-            Ok(l) => l,
-            Err(e) => {
-                dbg_log!("liệt kê USB lỗi: {e}");
-                return std::ptr::null_mut();
-            }
-        };
-        let Some(d) = usize::try_from(index).ok().and_then(|i| list.get(i)) else {
-            dbg_log!("sensorOpen({index}): chỉ có {} đầu đọc", list.len());
-            return std::ptr::null_mut();
-        };
-        let dev = match Device::open(d, false) {
-            Ok(dev) => dev,
-            Err(e) => {
-                log!("sensorOpen({index}) lỗi: {e}");
-                return std::ptr::null_mut();
-            }
-        };
+        let Some(dev) = open_device(index) else { return std::ptr::null_mut() };
         log!(
-            "mở {} {} SN {} ({}x{} @{}dpi, thông số {})",
+            "mở {} {} SN {} ({}x{} @{}dpi, thông số {}, firmware {:02x?})",
             dev.manufacturer,
             dev.model,
             dev.serial,
             dev.width,
             dev.height,
             dev.dpi,
-            if dev.settings_from_eeprom { "từ EEPROM" } else { "MẶC ĐỊNH (EEPROM lạ)" }
+            if dev.settings_from_eeprom { "từ EEPROM" } else { "MẶC ĐỊNH (EEPROM lạ)" },
+            dev.firmware
         );
+        if dev.stale > 0 {
+            log!("đã dọn {} byte ảnh còn kẹt từ phiên trước", dev.stale);
+        }
         let info = Info {
             vid: dev.vid,
             pid: dev.pid,
@@ -358,7 +448,8 @@ pub extern "C" fn sensorOpen(index: c_int) -> *mut c_void {
         };
         let s = Arc::new(Sensor {
             info,
-            inner: Mutex::new(Inner { dev: Some(dev), last_reopen: Instant::now(), idle_polls: 0, odd_polls: 0 }),
+            inner: Mutex::new(Inner { dev: Some(dev), last_reopen: Instant::now(), idle_polls: 0, odd_polls: 0, just_reset: false, got_image: false }),
+            closed: AtomicBool::new(false),
         });
         // Địa chỉ của Sensor trong Arc chỉ dùng làm SỐ định danh, không bao giờ deref.
         let p = Arc::as_ptr(&s) as *mut c_void;
@@ -377,8 +468,10 @@ pub extern "C" fn sensorClose(h: *mut c_void) -> c_int {
         let (_, s) = g.live.swap_remove(pos);
         drop(g);
         log!("sensorClose");
-        // Đóng đầu đọc ngay nếu không ai đang chụp; còn thì đóng khi lần chụp đó trả Arc.
-        drop(s);
+        s.shut();
+        let inner = lock(&s.inner);
+        let limit = if inner.got_image { SILENT_POLLS_USED } else { SILENT_POLLS_NEW };
+        WAS_SILENT.store(inner.idle_polls >= limit, Ordering::SeqCst);
         0
     })
 }
@@ -416,6 +509,13 @@ pub extern "C" fn sensorCapture(h: *mut c_void, buf: *mut u8, _size: c_int) -> c
                 (img.len() as c_int, None)
             }
             Ok(Frame::NoFinger) => (0, None),
+            Ok(Frame::Raw { got, count }) => {
+                log!(
+                    "đầu đọc gửi ẢNH THÔ {got} byte thay vì ảnh đã xử lý (lần {count} liên tiếp) -> đã đọc hết, đặt lại chế độ, {} ms",
+                    t.elapsed().as_millis()
+                );
+                (0, None)
+            }
             Ok(Frame::Odd { len, value }) => {
                 odd = Some((len, value));
                 (0, None)
@@ -435,6 +535,9 @@ pub extern "C" fn sensorCapture(h: *mut c_void, buf: *mut u8, _size: c_int) -> c
             inner.idle_polls += 1;
         } else {
             inner.idle_polls = 0;
+        }
+        if ret > 0 {
+            inner.got_image = true;
         }
         match odd {
             Some((len, value)) => {
@@ -457,11 +560,9 @@ pub extern "C" fn sensorCapture(h: *mut c_void, buf: *mut u8, _size: c_int) -> c
         }
         if let Some(e) = err {
             log!("chụp lỗi USB: {e} sau {} ms -> mở lại đầu đọc ngay", t.elapsed().as_millis());
-            inner.dev = None;
             // Lỗi giữa chừng (không phải rút cáp) thì mở lại NGAY: trước đây bị chặn bởi khoảng
             // 2 s tính từ lần mở trước -> mất thêm 2 s (~10 lần hỏi) không chụp được gì.
-            inner.last_reopen = Instant::now().checked_sub(REOPEN_INTERVAL).unwrap_or(inner.last_reopen);
-            s.reopen(&mut inner);
+            s.force_reopen(&mut inner);
         }
         ret
     })
@@ -596,14 +697,19 @@ pub extern "C" fn sensorCheckLic(h: *mut c_void, challenge: c_uint, _ptr: *mut c
         if inner.dev.is_none() {
             s.reopen(&mut inner);
         }
-        let Some(dev) = inner.dev.as_ref() else { return ERR_NO_DEVICE };
-        match dev.license_response(challenge) {
-            Ok(v) => v as c_int,
-            Err(e) => {
-                log!("sensorCheckLic({challenge:#x}) lỗi: {e}");
-                ERR_USB
+        // Thuật toán chỉ hỏi MỘT lần lúc khởi tạo, sai là OpenDevice hỏng hẳn -> phải cố trả lời.
+        for attempt in 1..=OPEN_ATTEMPTS {
+            match inner.dev.as_ref().map(|d| d.license_response(challenge)) {
+                Some(Ok(v)) => return v as c_int,
+                Some(Err(e)) => log!("sensorCheckLic({challenge:#x}) lỗi (lần {attempt}/{OPEN_ATTEMPTS}): {e}"),
+                None => log!("sensorCheckLic({challenge:#x}): chưa mở lại được đầu đọc (lần {attempt}/{OPEN_ATTEMPTS})"),
+            }
+            if attempt < OPEN_ATTEMPTS {
+                std::thread::sleep(RETRY_DELAY);
+                s.force_reopen(&mut inner);
             }
         }
+        ERR_USB
     })
 }
 

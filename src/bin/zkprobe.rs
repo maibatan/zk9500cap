@@ -70,6 +70,7 @@ fn main() {
                 std::thread::sleep(Duration::from_millis(800));
             }
             Ok(Frame::NoFinger) => std::thread::sleep(Duration::from_millis(200)),
+            Ok(Frame::Raw { got, count }) => println!("  ảnh THÔ {got} byte (lần {count}), đã đặt lại chế độ"),
             Ok(Frame::Odd { len, value }) => {
                 println!("0xEA trả lời bất thường: {len} byte, giá trị {value:#04x}");
                 std::thread::sleep(Duration::from_millis(200));
